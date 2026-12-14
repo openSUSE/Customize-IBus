@@ -10,6 +10,7 @@ import GObject from 'gi://GObject';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 import IBus from 'gi://IBus';
 import Pango from 'gi://Pango';
@@ -1420,6 +1421,9 @@ const IBusTrayClickSwitch = GObject.registerClass(
 );
 
 /* Indicator */
+const FOCUS_OUT_GRACE_MS = 150;
+const TOGGLE_WINDOW_US = 400_000;
+
 const IBusInputSourceIndicator = GObject.registerClass(
     {
         Properties: {
@@ -1554,14 +1558,30 @@ const IBusInputSourceIndicator = GObject.registerClass(
             this.font_style = '';
             this.opacity_style = '';
             this.visible = false;
-            this._justSwitchedWindow = false;
+            this._panelService = null;
+            this._isOpen = false;
+            this._hasFocus = false;
+            this._hasCursorPos = false;
+            this._toggleDeadlineUs = 0;
+            this._deferredByCandidate = false;
+            this._lastWindow = InputSourceManager._getCurrentWindow();
+            this._showDelayId = 0;
+            this._autoHideId = 0;
+            this._focusOutId = 0;
+            this._candidateIdleId = 0;
             this.style_class = 'candidate-popup-boxpointer';
             this._dummyCursor = new Clutter.Actor({opacity: 0});
-            Main.layoutManager.uiGroup.add_child(this._dummyCursor);
-            Main.layoutManager.addTopChrome(this);
+            const inputPanelGroup = global.compositor.get_input_panel_group?.();
+            if (inputPanelGroup?.get_parent() === Main.layoutManager.uiGroup) {
+                inputPanelGroup.add_child(this._dummyCursor);
+                inputPanelGroup.add_child(this);
+            } else {
+                Main.layoutManager.uiGroup.add_child(this._dummyCursor);
+                Main.layoutManager.addTopChrome(this);
+            }
             let box = new St.BoxLayout({
                 style_class: 'candidate-popup-content',
-                vertical: true,
+                orientation: Clutter.Orientation.VERTICAL,
             });
             this.bin.set_child(box);
             this._inputIndicatorLabel = new St.Label({
@@ -1576,9 +1596,57 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 this._child_opacity.push(candidate_child[i].get_opacity());
             }
 
+            if (Clutter.ScrollController) {
+                this._scrollController = new Clutter.ScrollController({
+                    flags:
+                        Clutter.ScrollControllerFlags.DISCRETE |
+                        Clutter.ScrollControllerFlags.SCROLL_VERTICAL,
+                });
+                this._scrollControllerID = this._scrollController.connect(
+                    'scroll',
+                    (_controller, _sprite, _source, _dx, dy) => {
+                        if (this.use_scroll && dy !== 0) _activateInputMode();
+                    }
+                );
+                this.add_action(this._scrollController);
+            }
+
             this._bindSettings();
 
-            this._panelService = null;
+            this._ibusReadyID = IBusManager.connect('ready', () => {
+                this._syncPanelService();
+            });
+            this._currentSourceChangedID = InputSourceManager.connect(
+                'current-source-changed',
+                (_manager, oldSource) => {
+                    const prev = this._inputIndicatorLabel.text;
+                    const next = _getCurrentInputLabel();
+                    this._inputIndicatorLabel.text = next;
+                    if (
+                        (oldSource &&
+                            oldSource !== InputSourceManager.currentSource) ||
+                        (prev && next !== prev)
+                    )
+                        this._triggerToggle();
+                    else if (!this._isInputLabelAllowed())
+                        this._updateVisibility();
+                }
+            );
+            this._keymapChangedID = InputSourceManager.connect(
+                'keymap-changed',
+                () => {
+                    const prev = this._inputIndicatorLabel.text;
+                    const next = _getCurrentInputLabel();
+                    this._inputIndicatorLabel.text = next;
+                    if (prev && next !== prev) this._triggerToggle();
+                    else if (!this._isInputLabelAllowed())
+                        this._updateVisibility();
+                }
+            );
+            this._candidateVisibleID = CandidatePopup.connect(
+                'notify::visible',
+                () => this._onCandidatePopupVisibleChanged()
+            );
             this._overviewHiddenID = Main.overview.connect(
                 'hidden',
                 this._onWindowChanged.bind(this)
@@ -1591,30 +1659,170 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 'notify::focus-window',
                 this._onWindowChanged.bind(this)
             );
+
+            this._syncPanelService();
+            this._inputIndicatorLabel.text = _getCurrentInputLabel();
+        }
+
+        _clearSource(prop) {
+            if (this[prop]) {
+                GLib.source_remove(this[prop]);
+                this[prop] = 0;
+            }
+        }
+
+        _inToggleWindow() {
+            return (
+                this._toggleDeadlineUs > 0 &&
+                GLib.get_monotonic_time() <= this._toggleDeadlineUs
+            );
+        }
+
+        _isInputLabelAllowed() {
+            const text = this._inputIndicatorLabel?.text;
+            if (!text) return false;
+            if (this.onlyASCII && !ASCIIMODES.includes(text)) return false;
+            if (this.ignoreSingleModeIME && IgnoreModes.includes(text))
+                return false;
+            return true;
+        }
+
+        _isInvalidCursorRect(x, y, w, h) {
+            if (![x, y, w, h].every(v => Number.isFinite(v) && v >= 0))
+                return true;
+            const rw = Math.round(w);
+            const rh = Math.round(h);
+            return (
+                (rw === 0 && rh === 0) ||
+                (Math.round(x) === 0 &&
+                    Math.round(y) === 0 &&
+                    rw <= 1 &&
+                    rh <= 1)
+            );
+        }
+
+        _scheduleFocusOut() {
+            if (this._focusOutId) return;
+            this._focusOutId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                FOCUS_OUT_GRACE_MS,
+                () => {
+                    this._focusOutId = 0;
+                    this._hasFocus = false;
+                    this._hasCursorPos = false;
+                    this._toggleDeadlineUs = 0;
+                    this._deferredByCandidate = false;
+                    this._closeIndicator();
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+        }
+
+        _onCandidatePopupVisibleChanged() {
+            this._clearSource('_candidateIdleId');
+            if (CandidatePopup.visible) {
+                this._updateVisibility();
+                return;
+            }
+            // Defer past synchronous panelService::focus-out dispatch since
+            // CandidatePopup closes before our focus-out handler runs.
+            this._candidateIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._candidateIdleId = 0;
+                if (!CandidatePopup.visible && !this._focusOutId)
+                    this._updateVisibility();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+
+        _disconnectPanelService(disconnectSignals = true) {
+            const panelService = this._panelService;
+            this._panelService = null;
+            for (const prop of [
+                '_panelServiceDestroyID',
+                '_setCursorLocationID',
+                '_setCursorLocationRelativeID',
+                '_focusInID',
+                '_focusOutID',
+            ]) {
+                if (disconnectSignals && this[prop] && panelService)
+                    panelService.disconnect(this[prop]);
+                this[prop] = 0;
+            }
+        }
+
+        _syncPanelService() {
+            if (IBusManager._panelService === this._panelService) return;
+            this._connectPanelService(IBusManager._panelService);
+            if (this._panelService)
+                console.log(_('IBus panel service connected!'));
+            this._inputIndicatorLabel.text = _getCurrentInputLabel();
         }
 
         _connectPanelService(panelService) {
+            this._disconnectPanelService(true);
             this._panelService = panelService;
-            if (!panelService) return;
+            if (!panelService) {
+                this._hasFocus = false;
+                this._hasCursorPos = false;
+                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+                return;
+            }
 
+            this._panelServiceDestroyID = panelService.connect(
+                'destroy',
+                () => {
+                    if (this._panelService !== panelService) return;
+                    this._disconnectPanelService(false);
+                    this._hasFocus = false;
+                    this._hasCursorPos = false;
+                    this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+                }
+            );
             this._setCursorLocationID = panelService.connect(
                 'set-cursor-location',
-                (ps, x, y, w, h) => {
-                    this._setDummyCursorGeometry(x, y, w, h);
+                (_ps, x, y, w, h) => {
+                    if (this._isInvalidCursorRect(x, y, w, h)) {
+                        this._scheduleFocusOut();
+                        return;
+                    }
+                    const focusWindow = global.display.focus_window;
+                    let rect = new Mtk.Rectangle({x, y, width: w, height: h});
+                    if (!global.stage.key_focus && focusWindow)
+                        rect = focusWindow.protocol_to_stage_rect(rect);
+                    this._setDummyCursorGeometry(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height
+                    );
                 }
             );
             try {
                 this._setCursorLocationRelativeID = panelService.connect(
                     'set-cursor-location-relative',
-                    (ps, x, y, w, h) => {
-                        if (!global.display.focus_window) return;
-                        let window =
-                            global.display.focus_window.get_compositor_private();
+                    (_ps, x, y, w, h) => {
+                        if (this._isInvalidCursorRect(x, y, w, h)) {
+                            this._scheduleFocusOut();
+                            return;
+                        }
+                        const focusWindow = global.display.focus_window;
+                        if (!focusWindow) return;
+                        const windowActor =
+                            focusWindow.get_compositor_private();
+                        if (!windowActor) return;
+                        let rect = new Mtk.Rectangle({
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                        });
+                        rect = focusWindow.protocol_to_stage_rect(rect);
+                        const scale = windowActor.get_resource_scale();
                         this._setDummyCursorGeometry(
-                            window.x + x,
-                            window.y + y,
-                            w,
-                            h
+                            windowActor.x + rect.x / scale,
+                            windowActor.y + rect.y / scale,
+                            rect.width / scale,
+                            rect.height / scale
                         );
                     }
                 );
@@ -1625,177 +1833,261 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 // signal's absence.
                 console.log(e);
             }
-            this._focusOutID = panelService.connect('focus-out', () => {
-                this.close(BoxPointer.PopupAnimation[this.animation]);
+            this._focusInID = panelService.connect('focus-in', (_ps, path) => {
+                if (path?.endsWith?.('/InputContext_1')) return;
+                this._clearSource('_focusOutId');
+                this._hasFocus = true;
+                if (!CandidatePopup.visible) this._updateVisibility();
             });
-            this._updatePropertyID = panelService.connect(
-                'update-property',
-                (engineName, prop) => {
-                    if (prop.get_key() === INPUTMODE) {
-                        this._inputIndicatorLabel.text = this._getInputLabel();
-                        this._updateVisibility(true);
-                    }
-                }
-            );
-            this._currentSourceChangedID = InputSourceManager.connect(
-                'current-source-changed',
-                () => {
-                    this._inputIndicatorLabel.text = this._getInputLabel();
-                    this._justSwitchedWindow = true;
-                    this._updateVisibility(true);
-                }
-            );
-            this._registerPropertyID = panelService.connect(
-                'register-properties',
-                () => {
-                    this._inputIndicatorLabel.text = this._getInputLabel();
-                }
-            );
+            this._focusOutID = panelService.connect('focus-out', () => {
+                this._clearSource('_candidateIdleId');
+                this._scheduleFocusOut();
+            });
         }
 
         _setDummyCursorGeometry(x, y, w, h) {
-            this._dummyCursor.set_position(Math.round(x), Math.round(y));
-            this._dummyCursor.set_size(Math.round(w), Math.round(h));
-            this.setPosition(this._dummyCursor, 0);
+            if (this._isInvalidCursorRect(x, y, w, h)) {
+                this._scheduleFocusOut();
+                return;
+            }
+            const posX = Math.round(x);
+            const posY = Math.round(y);
+            const width = Math.max(0, Math.round(w));
+            const height = Math.max(0, Math.round(h));
+
+            this._clearSource('_focusOutId');
+            const [prevX, prevY] = this._dummyCursor.get_position();
+            const [prevW, prevH] = this._dummyCursor.get_size();
+            const sameGeometry =
+                this._hasCursorPos &&
+                prevX === posX &&
+                prevY === posY &&
+                prevW === width &&
+                prevH === height;
+
+            this._hasFocus = true;
+            this._hasCursorPos = true;
+            this._dummyCursor.set_position(posX, posY);
+            this._dummyCursor.set_size(width, height);
+
+            const isToggle =
+                this._inToggleWindow() || this._deferredByCandidate;
+            if (this.onlyOnToggle && !isToggle) {
+                if (this._isOpen) this.setPosition(this._dummyCursor, 0);
+                return;
+            }
+            if (
+                sameGeometry &&
+                (this._isOpen || (!isToggle && this._showDelayId))
+            )
+                return;
             this._updateVisibility();
         }
 
+        _closeIndicator(animation = BoxPointer.PopupAnimation[this.animation]) {
+            this._stopDrag();
+            this._clearSource('_autoHideId');
+            this._clearSource('_showDelayId');
+            const wasOpen = this._isOpen;
+            this._isOpen = false;
+            if (
+                this.visible &&
+                (wasOpen || animation === BoxPointer.PopupAnimation.NONE)
+            )
+                this.close(animation);
+        }
+
+        vfunc_allocate(box) {
+            // uiGroup has no_layout set, so ClutterStage runs shallow relayouts
+            // in LIFO order; ensure _dummyCursor is allocated before
+            // BoxPointer._reposition() reads its transformed extents.
+            const cursor = this._dummyCursor;
+            if (cursor?.mapped && !cursor.has_allocation()) {
+                const [x, y] = cursor.get_position();
+                cursor.allocate_preferred_size(x, y);
+            }
+            super.vfunc_allocate(box);
+        }
+
         _showIndicator() {
-            this.open(BoxPointer.PopupAnimation[this.animation]);
-            // We shouldn't be above some components like the screenshot UI,
-            // so don't raise to the top.
-            // The on-screen keyboard is expected to be above any entries,
-            // so just above the keyboard gets us to the right layer.
+            const shouldOpen = !this._isOpen;
+            this._isOpen = true;
+            this.setPosition(this._dummyCursor, 0);
             const {keyboardBox} = Main.layoutManager;
-            this.get_parent().set_child_above_sibling(this, keyboardBox);
+            const parent = this.get_parent();
+            if (parent && keyboardBox?.get_parent() === parent) {
+                parent.set_child_above_sibling(this._dummyCursor, keyboardBox);
+                parent.set_child_above_sibling(this, this._dummyCursor);
+            }
+            if (shouldOpen)
+                this.open(BoxPointer.PopupAnimation[this.animation]);
+            this._clearSource('_autoHideId');
             if (this.enableAutoHide)
-                this._lastTimeOut = GLib.timeout_add_seconds(
+                this._autoHideId = GLib.timeout_add_seconds(
                     GLib.PRIORITY_DEFAULT,
                     this.hideTime,
                     () => {
-                        this.close(BoxPointer.PopupAnimation[this.animation]);
-                        this._lastTimeOut = null;
+                        this._autoHideId = 0;
+                        this._closeIndicator();
                         return GLib.SOURCE_REMOVE;
                     }
                 );
         }
 
-        _updateVisibility(sourceToggle = false) {
-            this.visible = !CandidatePopup.visible;
-            if (this.onlyOnToggle) this.visible = sourceToggle;
-            if (this.onlyASCII)
-                if (!ASCIIMODES.includes(this._inputIndicatorLabel.text))
-                    this.visible = false;
-            if (this.ignoreSingleModeIME)
-                if (IgnoreModes.includes(this._inputIndicatorLabel.text))
-                    this.visible = false;
-            if (this.visible && !sourceToggle) {
-                let position = this._dummyCursor.get_position();
-                if (
-                    Math.round(position[0]) === 0 &&
-                    Math.round(position[1]) === 0
-                )
-                    this.visible = false;
+        _syncWindow() {
+            const currentWindow = InputSourceManager._getCurrentWindow();
+            if (currentWindow !== this._lastWindow) {
+                this._lastWindow = currentWindow;
+                this._clearSource('_focusOutId');
+                this._clearSource('_candidateIdleId');
+                this._hasFocus = false;
+                this._hasCursorPos = false;
+                this._deferredByCandidate = false;
+                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
             }
-            if (this._lastTimeOut) {
-                GLib.source_remove(this._lastTimeOut);
-                this._lastTimeOut = null;
+            return currentWindow;
+        }
+
+        _triggerToggle() {
+            const currentWindow = this._syncWindow();
+            this._inputIndicatorLabel.text = _getCurrentInputLabel();
+            if (!currentWindow) {
+                this._toggleDeadlineUs = 0;
+                this._closeIndicator();
+                return;
             }
-            if (this._lastTimeIn) {
-                GLib.source_remove(this._lastTimeIn);
-                this._lastTimeIn = null;
+            this._toggleDeadlineUs =
+                GLib.get_monotonic_time() + TOGGLE_WINDOW_US;
+            this._updateVisibility();
+        }
+
+        _updateVisibility() {
+            if (
+                !Main.layoutManager.monitors?.length ||
+                !this._isInputLabelAllowed()
+            ) {
+                this._toggleDeadlineUs = 0;
+                this._deferredByCandidate = false;
+                this._closeIndicator();
+                return;
             }
-            if (this.visible) {
-                this.setPosition(this._dummyCursor, 0);
-                if (
-                    this.enableShowDelay &&
-                    !sourceToggle &&
-                    !this._justSwitchedWindow
-                ) {
-                    this.close(BoxPointer.PopupAnimation.NONE);
-                    this._lastTimeIn = GLib.timeout_add_seconds(
-                        GLib.PRIORITY_DEFAULT,
-                        this.showTime,
-                        () => {
-                            this._lastTimeIn = null;
+            if (CandidatePopup.visible) {
+                if (this._inToggleWindow()) this._deferredByCandidate = true;
+                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+                return;
+            }
+            const isToggle =
+                this._inToggleWindow() || this._deferredByCandidate;
+            if (!this._hasFocus || !this._hasCursorPos) {
+                if (!isToggle) this._closeIndicator();
+                return;
+            }
+            if (this.onlyOnToggle && !isToggle) return;
+
+            this._deferredByCandidate = false;
+            if (this.onlyOnToggle) this._toggleDeadlineUs = 0;
+            this._clearSource('_autoHideId');
+            this._clearSource('_showDelayId');
+
+            if (this.enableShowDelay && !isToggle) {
+                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+                this._showDelayId = GLib.timeout_add_seconds(
+                    GLib.PRIORITY_DEFAULT,
+                    this.showTime,
+                    () => {
+                        this._showDelayId = 0;
+                        if (
+                            !this.onlyOnToggle &&
+                            this._hasFocus &&
+                            this._hasCursorPos &&
+                            !CandidatePopup.visible &&
+                            this._isInputLabelAllowed()
+                        )
                             this._showIndicator();
-                            return GLib.SOURCE_REMOVE;
-                        }
-                    );
-                } else {
-                    if (this.enableShowDelay && !sourceToggle)
-                        this._justSwitchedWindow = false;
-                    this._showIndicator();
-                }
+                        return GLib.SOURCE_REMOVE;
+                    }
+                );
             } else {
-                this.close(BoxPointer.PopupAnimation[this.animation]);
+                this._showIndicator();
             }
         }
 
         _onWindowChanged() {
-            if (IBusManager._panelService !== this._panelService) {
-                this._connectPanelService(IBusManager._panelService);
-                console.log(_('IBus panel service connected!'));
-                this._inputIndicatorLabel.text = this._getInputLabel();
+            this._syncPanelService();
+            const currentWindow = this._syncWindow();
+            if (!currentWindow) {
+                this._toggleDeadlineUs = 0;
+                this._closeIndicator();
+                return;
             }
-            if (
-                InputSourceManager._getCurrentWindow() &&
-                IBusManager._panelService
-            ) {
-                this._inputIndicatorLabel.text = this._getInputLabel();
-                this._justSwitchedWindow = true;
-                this._updateVisibility(true);
-            }
-        }
-
-        _getInputLabel() {
-            return _getCurrentInputLabel();
+            if (this._panelService) this._triggerToggle();
         }
 
         /* Settings */
         // Indicate only when switching input source
         set inputindtog(inputindtog) {
             this.onlyOnToggle = inputindtog;
+            if (inputindtog) this._clearSource('_showDelayId');
         }
 
         // Indicate only when using ASCII mode
         set inputindASCII(inputindASCII) {
             this.onlyASCII = inputindASCII;
+            if (
+                (this._isOpen || this._showDelayId) &&
+                !this._isInputLabelAllowed()
+            )
+                this._updateVisibility();
         }
 
         // Don't indicate when using single mode IME
         set inputindsingle(inputindsingle) {
             this.ignoreSingleModeIME = inputindsingle;
+            if (
+                (this._isOpen || this._showDelayId) &&
+                !this._isInputLabelAllowed()
+            )
+                this._updateVisibility();
+        }
+
+        _updateReactive() {
+            this.reactive = Boolean(
+                this._buttonRightPressID ||
+                this.use_scroll ||
+                this.enableLeftClick
+            );
         }
 
         // Enable right click to close indicator
         set inputindrigc(inputindrigc) {
+            if (this._buttonRightPressID)
+                (this.disconnect(this._buttonRightPressID),
+                    (this._buttonRightPressID = 0));
             if (inputindrigc) {
-                this.reactive = true;
                 this._buttonRightPressID = this.connect(
                     'button-press-event',
-                    (actor, event) => {
+                    (_actor, event) => {
                         if (_eventHasButton(event, SECONDARY_BUTTON)) {
-                            this.close(
-                                BoxPointer.PopupAnimation[this.animation]
-                            );
+                            this._toggleDeadlineUs = 0;
+                            this._deferredByCandidate = false;
+                            this._closeIndicator();
                         }
                     }
                 );
-            } else {
-                if (this._buttonRightPressID)
-                    (this.disconnect(this._buttonRightPressID),
-                        (this._buttonRightPressID = 0));
             }
+            this._updateReactive();
         }
 
         // Enable scroll to switch input source
         set inputindscroll(inputindscroll) {
             this.use_scroll = inputindscroll;
+            if (this._scrollController)
+                this._scrollController.enabled = Boolean(inputindscroll);
+            this._updateReactive();
         }
 
         vfunc_scroll_event(event) {
-            if (this.use_scroll)
+            if (!this._scrollController && this.use_scroll)
                 switch (event.get_scroll_direction()) {
                     case Clutter.ScrollDirection.UP:
                     case Clutter.ScrollDirection.DOWN:
@@ -1865,10 +2157,10 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 } else {
                     this._use_move();
                 }
+            this._updateReactive();
         }
 
         _use_switch() {
-            this.reactive = true;
             this._buttonPressID = this.connect(
                 'button-press-event',
                 (actor, event) => {
@@ -1879,7 +2171,6 @@ const IBusInputSourceIndicator = GObject.registerClass(
         }
 
         _use_move() {
-            this.reactive = true;
             this._buttonPressID = this.connect(
                 'button-press-event',
                 (actor, event) => {
@@ -2123,39 +2414,39 @@ const IBusInputSourceIndicator = GObject.registerClass(
         }
 
         _destroy_indicator() {
-            this.close(BoxPointer.PopupAnimation[this.animation]);
+            this._closeIndicator(BoxPointer.PopupAnimation.NONE);
             this._destroy_lclick();
+            if (this._scrollController) {
+                if (this._scrollControllerID) {
+                    this._scrollController.disconnect(this._scrollControllerID);
+                    this._scrollControllerID = 0;
+                }
+                this.remove_action(this._scrollController);
+                this._scrollController = null;
+            }
             if (this._buttonRightPressID)
                 (this.disconnect(this._buttonRightPressID),
                     (this._buttonRightPressID = 0));
-            if (this._setCursorLocationID)
-                (this._panelService.disconnect(this._setCursorLocationID),
-                    (this._setCursorLocationID = 0));
-            if (this._setCursorLocationRelativeID)
-                (this._panelService.disconnect(
-                    this._setCursorLocationRelativeID
-                ),
-                    (this._setCursorLocationRelativeID = 0));
-            if (this._focusOutID)
-                (this._panelService.disconnect(this._focusOutID),
-                    (this._focusOutID = 0));
-            if (this._updatePropertyID)
-                (this._panelService.disconnect(this._updatePropertyID),
-                    (this._updatePropertyID = 0));
-            if (this._registerPropertyID)
-                (this._panelService.disconnect(this._registerPropertyID),
-                    (this._registerPropertyID = 0));
+            if (this._themeContextChangedID && this._themeContext) {
+                this._themeContext.disconnect(this._themeContextChangedID);
+                this._themeContextChangedID = 0;
+                this._themeContext = null;
+            }
+            this._disconnectPanelService(true);
+            if (this._ibusReadyID)
+                (IBusManager.disconnect(this._ibusReadyID),
+                    (this._ibusReadyID = 0));
             if (this._currentSourceChangedID)
                 (InputSourceManager.disconnect(this._currentSourceChangedID),
                     (this._currentSourceChangedID = 0));
-            if (this._lastTimeOut) {
-                GLib.source_remove(this._lastTimeOut);
-                this._lastTimeOut = null;
-            }
-            if (this._lastTimeIn) {
-                GLib.source_remove(this._lastTimeIn);
-                this._lastTimeIn = null;
-            }
+            if (this._keymapChangedID)
+                (InputSourceManager.disconnect(this._keymapChangedID),
+                    (this._keymapChangedID = 0));
+            if (this._candidateVisibleID)
+                (CandidatePopup.disconnect(this._candidateVisibleID),
+                    (this._candidateVisibleID = 0));
+            this._clearSource('_focusOutId');
+            this._clearSource('_candidateIdleId');
         }
 
         destroy() {
@@ -2169,11 +2460,14 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 (Main.overview.disconnect(this._overviewHiddenID),
                     (this._overviewHiddenID = 0));
             this._destroy_indicator();
-            // _dummyCursor is parented to uiGroup rather than to this actor,
-            // so it has to be destroyed explicitly.
+            // Hide synchronously before actor disposal so BoxPointer restores
+            // compositor unredirection across both GS <= 50 and GS 51+.
+            this.hide();
+            // _dummyCursor is parented to inputPanelGroup/uiGroup rather than
+            // to this actor, so it has to be destroyed explicitly.
             if (this._dummyCursor)
                 (this._dummyCursor.destroy(), (this._dummyCursor = null));
-            // Drops the indicator from the top chrome; children such as
+            // Drops the indicator from its parent container; children such as
             // _inputIndicatorLabel are destroyed along with it.
             super.destroy();
         }
