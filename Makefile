@@ -17,7 +17,7 @@ ifeq ($(strip $(DESTDIR)),)
 	INSTALLBASE = $(HOME)/.local/share/gnome-shell/extensions
 else
 	INSTALLTYPE = system
-	SHARE_PREFIX = $(DESTDIR)/usr/share
+	SHARE_PREFIX = $(abspath $(DESTDIR))/usr/share
 	INSTALLBASE = $(SHARE_PREFIX)/gnome-shell/extensions
 endif
 
@@ -38,6 +38,9 @@ MSGDIR = locale/$(LANGUAGE)/LC_MESSAGES
 INSTDIR = usr/share/gnome-shell/extensions
 MSGSRC = $(MSGDIR)/$(NAME).po
 MSGAIM = $(MSGDIR)/$(NAME).mo
+
+.PHONY: all clean _build zip install potfile pofile mergepo debprepare deb \
+	edigest emerge guix pkg-plist pkg ppa rpm arch
 
 all: _build
 
@@ -81,7 +84,6 @@ _build: $(SCMCPL) $(MSGPOS:.po=.mo)
 	cp -r $(UUID)/* _build
 	-rm -fR _build/locale/*/LC_MESSAGES/*.po
 	-rm -fR _build/locale/*.pot
-	-rm -fR _build/schemas/gschemas.compiled
 	if [ `uname` = "Linux" ]; then \
 		sed -i 's/"version": [[:digit:]]\+/"version": $(VERSION)/' _build/metadata.json; \
 	else \
@@ -90,7 +92,7 @@ _build: $(SCMCPL) $(MSGPOS:.po=.mo)
 
 zip: _build
 	cd _build ; \
-		zip -qr "$(NAME)_v$(shell cat _build/metadata.json | grep \"version\" | sed -e 's/[^0-9]*//').zip" .
+		zip -qr "$(NAME)_v$(shell cat _build/metadata.json | grep \"version\" | sed -e 's/[^0-9]*//').zip" . -x schemas/gschemas.compiled
 	mv _build/*.zip ./
 
 install: _build
@@ -123,6 +125,7 @@ mergepo: potfile pofile
 		rm -fR $(MSGDIR)/*po~
 
 debprepare: _build
+	rm -rf deb/_build
 	mv _build deb
 
 deb: debprepare
