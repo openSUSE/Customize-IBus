@@ -157,7 +157,8 @@
     </key>
     <key type="b" name="input-indicator-only-on-toggle">
         <default>false</default>
-        <summary>use input indicator only on toggle</summary>
+        <summary>use input indicator only when switching input source or focusing input</summary>
+        <description>Show the input source indicator only when switching input sources/modes or focusing an input field.</description>
     </key>
     <key type="b" name="input-indicator-only-use-ascii">
         <default>false</default>

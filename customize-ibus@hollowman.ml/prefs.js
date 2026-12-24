@@ -576,7 +576,9 @@ const CustomizeIBus = GObject.registerClass(
             );
             this._ibus_indicator._add(
                 this._switchLabelMaker(
-                    _('Indicate only when switching input source')
+                    _(
+                        'Indicate only when switching input source or focusing input'
+                    )
                 ),
                 this._field_indicator_only_toggle
             );
@@ -1887,7 +1889,7 @@ const CustomizeIBus = GObject.registerClass(
                     use_markup: true,
                     wrap: true,
                     label: _(
-                        'Here you can set to show input source indicator, default is to show indicator every time you type, move caret or switch input source. You can set to show indicator only when switching input source. You can also set to only notify in ASCII mode (for multi-mode IME), not notify when using single mode IME, mouse right click to close indicator, scroll to switch input source, popup animation, font, mouse left click to switch input source or drag to move indicator, indicator opacity, enable show delay and show timeout (in seconds), enable auto-hide and auto-hide timeout (in seconds).'
+                        'Here you can set to show input source indicator, default is to show indicator every time you type, move caret or switch input source. You can set to show indicator only when switching input source or focusing input. You can also set to only notify in ASCII mode (for multi-mode IME), not notify when using single mode IME, mouse right click to close indicator, scroll to switch input source, popup animation, font, mouse left click to switch input source or drag to move indicator, indicator opacity, enable show delay and show timeout (in seconds), enable auto-hide and auto-hide timeout (in seconds).'
                     ),
                 })
             );
@@ -1896,7 +1898,7 @@ const CustomizeIBus = GObject.registerClass(
                     use_markup: true,
                     wrap: true,
                     label: _(
-                        '<span size="small"><b>Note:</b> If you choose to enable the show delay, there won\'t be a show delay when you switch input source or window.</span>'
+                        '<span size="small"><b>Note:</b> If you choose to enable the show delay, there won\'t be a show delay when you switch input source.</span>'
                     ),
                 })
             );

@@ -138,7 +138,7 @@ Support Customization of:
     - Add Additional Menu
 - Input Source Indicator Appearance and Interaction Settings
     - Enable Indicator
-    - Only Indicate when Switching Input Mode
+    - Only Indicate when Switching Input Source or Focusing Input
     - Only Indicate when Using ASCII Input Mode
     - Not Indicate when Using Single Mode IME
     - Right-click Indicator to Hide
