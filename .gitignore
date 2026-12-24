@@ -5,4 +5,32 @@
 .DS_Store
 
 # build artifacts
+/_build
+/*.zip
+customize-ibus@hollowman.ml/locale/*/LC_MESSAGES/*.mo
+customize-ibus@hollowman.ml/locale/*/LC_MESSAGES/*.po~
 customize-ibus@hollowman.ml/schemas/gschemas.compiled
+
+# packaging artifacts
+/*.buildinfo
+/*.changes
+/*.deb
+/*.dsc
+/*.pkg
+/*.pkg.tar.zst
+/*.rpm
+/*.tar.gz
+/*.tar.xz
+/*.upload
+/pkg
+/src
+/bsd/All
+/bsd/distinfo
+/bsd/pkg-plist
+/bsd/share
+/bsd/work
+/deb/_build
+/deb/debian/.debhelper
+/deb/debian/debhelper-build-stamp
+/deb/debian/files
+/deb/debian/gnome-shell-extension-customize-ibus*
