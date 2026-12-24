@@ -36,7 +36,6 @@ import * as BoxPointer from 'resource:///org/gnome/shell/ui/boxpointer.js';
 import * as keyboard from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 const InputSourcePopup = keyboard.InputSourcePopup;
-const InputSourceIndicator = Main.panel.statusArea.keyboard;
 import * as IBusManagerImported from 'resource:///org/gnome/shell/misc/ibusManager.js';
 
 let Me = null;
@@ -90,6 +89,32 @@ function _setGlobalCursor(cursorName) {
 
 function _eventHasButton(event, buttonNum) {
     return event?.get_button?.() === buttonNum;
+}
+
+function _getInputSourceIndicator() {
+    return Main.panel?.statusArea?.keyboard ?? null;
+}
+
+function _activateInputMode() {
+    if (IBusManager?._panelService)
+        IBusManager.activateProperty(INPUTMODE, IBus.PropState.CHECKED);
+}
+
+function _getCurrentInputLabel() {
+    const indicator = _getInputSourceIndicator();
+    const source =
+        indicator?._getCurrentSource?.() ??
+        (InputSourceManager?.keyboardManager?.isExternal?.()
+            ? InputSourceManager.keyboardManager
+            : InputSourceManager?.currentSource);
+    if (!source) return '';
+    const index =
+        indicator?._calculateSourceIndicatorIndex?.(source) ?? source.index;
+    return (
+        indicator?._indicatorLabels?.[index]?.get_text?.() ||
+        source.shortName ||
+        ''
+    );
 }
 
 function _getArrowFlipOffsetY(actor) {
@@ -295,16 +320,21 @@ const IBusClickSwitch = GObject.registerClass(
                                         BoxPointer.PopupAnimation.NONE
                                     );
                                 if (this._clickSwitch) {
-                                    IBusManager.activateProperty(
-                                        INPUTMODE,
-                                        IBus.PropState.CHECKED
-                                    );
+                                    _activateInputMode();
                                 } else {
-                                    InputSourceIndicator.menu.open(
-                                        InputSourceIndicator.menu.activeMenu
-                                            ? BoxPointer.PopupAnimation.FADE
-                                            : BoxPointer.PopupAnimation.FULL
+                                    const menu =
+                                        _getInputSourceIndicator()?.menu;
+                                    const fadeOnly = Boolean(
+                                        Main.panel.menuManager?.activeMenu
                                     );
+                                    if (menu?._getPopupAnimationFromParams)
+                                        menu.open({fadeOnly});
+                                    else
+                                        menu?.open(
+                                            fadeOnly
+                                                ? BoxPointer.PopupAnimation.FADE
+                                                : BoxPointer.PopupAnimation.FULL
+                                        );
                                     if (
                                         Main.panel.menuManager
                                             ?.ignoreRelease instanceof Function
@@ -707,11 +737,8 @@ const IBusAutoSwitch = GObject.registerClass(
         }
 
         get _state() {
-            const text =
-                InputSourceIndicator._indicatorLabels[
-                    InputSourceManager.currentSource.index
-                ].get_text();
-            return ASCIIMODES.includes(text);
+            const label = _getCurrentInputLabel();
+            return label ? ASCIIMODES.includes(label) : null;
         }
 
         get _toggle() {
@@ -725,6 +752,7 @@ const IBusAutoSwitch = GObject.registerClass(
                 return false;
             }
             let state = this._state;
+            if (state === null) return false;
             let stateConf;
             if (this._remember) {
                 let store = this._states.get(this._tmpWindow);
@@ -756,9 +784,7 @@ const IBusAutoSwitch = GObject.registerClass(
         }
 
         _onWindowChanged() {
-            if (this._toggle && IBusManager._panelService) {
-                IBusManager.activateProperty(INPUTMODE, IBus.PropState.CHECKED);
-            }
+            if (this._toggle) _activateInputMode();
         }
 
         _bindSettings() {
@@ -1330,29 +1356,26 @@ const IBusTrayClickSwitch = GObject.registerClass(
         }
 
         _disconnectClickHandler() {
+            const indicator = this._indicator;
+            this._indicator = null;
             if (
                 this._clickRecognizeID &&
-                InputSourceIndicator?._clickGesture?.disconnect instanceof
-                    Function
-            ) {
-                InputSourceIndicator._clickGesture.disconnect(
-                    this._clickRecognizeID
-                );
-                this._clickRecognizeID = 0;
-            }
-            if (this._buttonPressID) {
-                InputSourceIndicator.disconnect(this._buttonPressID);
-                this._buttonPressID = 0;
-            }
+                indicator?._clickGesture?.disconnect instanceof Function
+            )
+                indicator._clickGesture.disconnect(this._clickRecognizeID);
+            this._clickRecognizeID = 0;
+            if (this._buttonPressID && indicator)
+                indicator.disconnect(this._buttonPressID);
+            this._buttonPressID = 0;
         }
 
         _activateInputMode() {
-            IBusManager.activateProperty(INPUTMODE, IBus.PropState.CHECKED);
-            InputSourceIndicator.menu.close();
+            _activateInputMode();
+            _getInputSourceIndicator()?.menu?.close();
         }
 
-        _connectClickGesture(keyNum) {
-            const clickGesture = InputSourceIndicator?._clickGesture;
+        _connectClickGesture(indicator, keyNum) {
+            const clickGesture = indicator?._clickGesture;
             if (!clickGesture || !(clickGesture.connect instanceof Function))
                 return false;
 
@@ -1373,12 +1396,15 @@ const IBusTrayClickSwitch = GObject.registerClass(
             const keyNum =
                 traysswitchkey === 0 ? PRIMARY_BUTTON : SECONDARY_BUTTON;
             this._disconnectClickHandler();
+            const indicator = _getInputSourceIndicator();
+            if (!indicator) return;
+            this._indicator = indicator;
 
             // GNOME 50+ panel buttons are activated through Clutter.ClickGesture
             // and may not emit button-press-event reliably.
-            if (this._connectClickGesture(keyNum)) return;
+            if (this._connectClickGesture(indicator, keyNum)) return;
 
-            this._buttonPressID = InputSourceIndicator.connect(
+            this._buttonPressID = indicator.connect(
                 'button-press-event',
                 (_actor, event) => {
                     if (_eventHasButton(event, keyNum))
@@ -1723,8 +1749,7 @@ const IBusInputSourceIndicator = GObject.registerClass(
         }
 
         _getInputLabel() {
-            const labels = InputSourceIndicator._indicatorLabels;
-            return labels[InputSourceManager.currentSource.index].get_text();
+            return _getCurrentInputLabel();
         }
 
         /* Settings */
@@ -1774,10 +1799,7 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 switch (event.get_scroll_direction()) {
                     case Clutter.ScrollDirection.UP:
                     case Clutter.ScrollDirection.DOWN:
-                        IBusManager.activateProperty(
-                            INPUTMODE,
-                            IBus.PropState.CHECKED
-                        );
+                        _activateInputMode();
                         break;
                 }
             return Clutter.EVENT_PROPAGATE;
@@ -1850,12 +1872,8 @@ const IBusInputSourceIndicator = GObject.registerClass(
             this._buttonPressID = this.connect(
                 'button-press-event',
                 (actor, event) => {
-                    if (_eventHasButton(event, PRIMARY_BUTTON)) {
-                        IBusManager.activateProperty(
-                            INPUTMODE,
-                            IBus.PropState.CHECKED
-                        );
-                    }
+                    if (_eventHasButton(event, PRIMARY_BUTTON))
+                        _activateInputMode();
                 }
             );
         }
@@ -3171,24 +3189,39 @@ const Extensions = GObject.registerClass(
 
         // Show IBus tray icon
         set usetray(usetray) {
-            InputSourceIndicator.container.visible = usetray;
+            const indicator = _getInputSourceIndicator();
+            if (indicator?.container) indicator.container.visible = usetray;
+        }
+
+        _setMenuItem(prop, enabled, label, callback) {
+            if (enabled) {
+                if (this[prop]) return;
+                const indicator = _getInputSourceIndicator();
+                if (!indicator?.menu) return;
+                const item = indicator.menu.addAction(
+                    label,
+                    callback.bind(indicator)
+                );
+                item.connect('destroy', () => {
+                    if (this[prop] === item) delete this[prop];
+                });
+                this[prop] = item;
+            } else if (this[prop]) {
+                const item = this[prop];
+                delete this[prop];
+                item.destroy();
+            }
         }
 
         // Add Additional Menu Entries
         // Copying Emoji
         set menuibusemoji(menuibusemoji) {
-            if (menuibusemoji) {
-                if (this._menuibusemoji) return;
-                this._menuibusemoji = InputSourceIndicator.menu.addAction(
-                    _('Copy Emoji'),
-                    this._MenuIBusEmoji.bind(InputSourceIndicator)
-                );
-                this._menuibusemoji.visible = true;
-            } else {
-                if (!this._menuibusemoji) return;
-                this._menuibusemoji.visible = false;
-                delete this._menuibusemoji;
-            }
+            this._setMenuItem(
+                '_menuibusemoji',
+                menuibusemoji,
+                _('Copy Emoji'),
+                this._MenuIBusEmoji
+            );
         }
 
         _MenuIBusEmoji() {
@@ -3198,18 +3231,12 @@ const Extensions = GObject.registerClass(
 
         // This Extension's Preferences
         set menuextpref(menuextpref) {
-            if (menuextpref) {
-                if (this._menuextpref) return;
-                this._menuextpref = InputSourceIndicator.menu.addAction(
-                    _('Customize IBus'),
-                    this._MenuExtPref.bind(InputSourceIndicator)
-                );
-                this._menuextpref.visible = true;
-            } else {
-                if (!this._menuextpref) return;
-                this._menuextpref.visible = false;
-                delete this._menuextpref;
-            }
+            this._setMenuItem(
+                '_menuextpref',
+                menuextpref,
+                _('Customize IBus'),
+                this._MenuExtPref
+            );
         }
 
         _MenuExtPref() {
@@ -3219,18 +3246,12 @@ const Extensions = GObject.registerClass(
 
         // IBus Preferences
         set menuibuspref(menuibuspref) {
-            if (menuibuspref) {
-                if (this._menuibuspref) return;
-                this._menuibuspref = InputSourceIndicator.menu.addAction(
-                    _('IBus Preferences'),
-                    this._menuIBusPref.bind(InputSourceIndicator)
-                );
-                this._menuibuspref.visible = true;
-            } else {
-                if (!this._menuibuspref) return;
-                this._menuibuspref.visible = false;
-                delete this._menuibuspref;
-            }
+            this._setMenuItem(
+                '_menuibuspref',
+                menuibuspref,
+                _('IBus Preferences'),
+                this._menuIBusPref
+            );
         }
 
         _menuIBusPref() {
@@ -3240,18 +3261,12 @@ const Extensions = GObject.registerClass(
 
         // IBus Version
         set menuibusver(menuibusver) {
-            if (menuibusver) {
-                if (this._menuibusver) return;
-                this._menuibusver = InputSourceIndicator.menu.addAction(
-                    _('IBus Version'),
-                    this._MenuIBusVer.bind(InputSourceIndicator)
-                );
-                this._menuibusver.visible = true;
-            } else {
-                if (!this._menuibusver) return;
-                this._menuibusver.visible = false;
-                delete this._menuibusver;
-            }
+            this._setMenuItem(
+                '_menuibusver',
+                menuibusver,
+                _('IBus Version'),
+                this._MenuIBusVer
+            );
         }
 
         _MenuIBusVer() {
@@ -3279,18 +3294,12 @@ const Extensions = GObject.registerClass(
 
         // Restarting IBus
         set menuibusrest(menuibusrest) {
-            if (menuibusrest) {
-                if (this._menuibusrest) return;
-                this._menuibusrest = InputSourceIndicator.menu.addAction(
-                    _('Restart'),
-                    this._MenuIBusRest.bind(InputSourceIndicator)
-                );
-                this._menuibusrest.visible = true;
-            } else {
-                if (!this._menuibusrest) return;
-                this._menuibusrest.visible = false;
-                delete this._menuibusrest;
-            }
+            this._setMenuItem(
+                '_menuibusrest',
+                menuibusrest,
+                _('Restart'),
+                this._MenuIBusRest
+            );
         }
 
         _MenuIBusRest() {
@@ -3327,18 +3336,12 @@ const Extensions = GObject.registerClass(
 
         // Exiting IBus
         set menuibusexit(menuibusexit) {
-            if (menuibusexit) {
-                if (this._menuibusexit) return;
-                this._menuibusexit = InputSourceIndicator.menu.addAction(
-                    _('Quit'),
-                    this._MenuIBusExit.bind(InputSourceIndicator)
-                );
-                this._menuibusexit.visible = true;
-            } else {
-                if (!this._menuibusexit) return;
-                this._menuibusexit.visible = false;
-                delete this._menuibusexit;
-            }
+            this._setMenuItem(
+                '_menuibusexit',
+                menuibusexit,
+                _('Quit'),
+                this._MenuIBusExit
+            );
         }
 
         _MenuIBusExit() {
@@ -3414,6 +3417,9 @@ export default class CustomizeIBusExtension extends Extension {
         for (let i in InputSourceManager.inputSources) {
             IgnoreModes.push(InputSourceManager.inputSources[i].shortName);
         }
+        const keyboardManager = InputSourceManager?.keyboardManager;
+        if (keyboardManager?.isExternal?.() && keyboardManager.shortName)
+            IgnoreModes.push(keyboardManager.shortName);
     }
 
     /**
@@ -3443,6 +3449,10 @@ export default class CustomizeIBusExtension extends Extension {
             'sources-changed',
             this.updateIgnoreModes.bind(this)
         );
+        this._keymapIgnoreModesID = InputSourceManager.connect(
+            'keymap-changed',
+            this.updateIgnoreModes.bind(this)
+        );
         this._ext = new Extensions();
     }
 
@@ -3461,6 +3471,9 @@ export default class CustomizeIBusExtension extends Extension {
         if (this._updateIgnoreModesID)
             (InputSourceManager.disconnect(this._updateIgnoreModesID),
                 (this._updateIgnoreModesID = 0));
+        if (this._keymapIgnoreModesID)
+            (InputSourceManager.disconnect(this._keymapIgnoreModesID),
+                (this._keymapIgnoreModesID = 0));
         IBusSettings = null;
         gsettings = null;
         ngsettings = null;
