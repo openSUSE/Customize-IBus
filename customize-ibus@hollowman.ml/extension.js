@@ -101,21 +101,29 @@ function _activateInputMode() {
         IBusManager.activateProperty(INPUTMODE, IBus.PropState.CHECKED);
 }
 
-function _getCurrentInputLabel() {
+function _getCurrentInputSource(indicator) {
+    if (indicator?._getCurrentSource) return indicator._getCurrentSource();
+    const km = InputSourceManager?.keyboardManager;
+    return km?.isExternal?.() ? km : InputSourceManager?.currentSource;
+}
+
+function _getCurrentInputSourceInfo() {
     const indicator = _getInputSourceIndicator();
-    const source =
-        indicator?._getCurrentSource?.() ??
-        (InputSourceManager?.keyboardManager?.isExternal?.()
-            ? InputSourceManager.keyboardManager
-            : InputSourceManager?.currentSource);
-    if (!source) return '';
-    const index =
-        indicator?._calculateSourceIndicatorIndex?.(source) ?? source.index;
-    return (
+    const source = _getCurrentInputSource(indicator);
+    if (!source) return {key: '', label: ''};
+    const index = indicator?._calculateSourceIndicatorIndex
+        ? indicator._calculateSourceIndicatorIndex(source)
+        : source.index;
+    const label =
         indicator?._indicatorLabels?.[index]?.get_text?.() ||
         source.shortName ||
-        ''
-    );
+        '';
+    const key = `${source.type ?? 'external'}:${source.id ?? 'external'}`;
+    return {key, label};
+}
+
+function _getCurrentInputLabel() {
+    return _getCurrentInputSourceInfo().label;
 }
 
 function _getArrowFlipOffsetY(actor) {
@@ -1422,7 +1430,20 @@ const IBusTrayClickSwitch = GObject.registerClass(
 
 /* Indicator */
 const FOCUS_OUT_GRACE_MS = 150;
+const FOCUS_CURSOR_FALLBACK_MS = 40;
+const FOCUS_CURSOR_STALE_US = 250_000;
+const FOCUS_RECHECK_US = 120_000;
 const TOGGLE_WINDOW_US = 400_000;
+const FocusShow = {
+    NONE: 0,
+    NEW: 1,
+    RECHECK: 2,
+};
+const ToggleState = {
+    NONE: 0,
+    PENDING: 1,
+    DEFERRED: 2,
+};
 
 const IBusInputSourceIndicator = GObject.registerClass(
     {
@@ -1559,15 +1580,28 @@ const IBusInputSourceIndicator = GObject.registerClass(
             this.opacity_style = '';
             this.visible = false;
             this._panelService = null;
+            this._panelServiceSignals = [];
+            this._signals = [];
+            this._contextSyncCancellable = null;
             this._isOpen = false;
             this._hasFocus = false;
             this._hasCursorPos = false;
+            this._focusShow = FocusShow.NONE;
+            this._recheckDeadlineUs = 0;
+            this._lastFocusPath = null;
+            this._pendingCursorRect = null;
+            this._lastWindowCursorRect = null;
+            this._needsFreshCursorForWindow = false;
+            this._showDelayElapsed = false;
+            this._toggleState = ToggleState.NONE;
             this._toggleDeadlineUs = 0;
-            this._deferredByCandidate = false;
+            this._lastSourceKey = '';
             this._lastWindow = InputSourceManager._getCurrentWindow();
             this._showDelayId = 0;
             this._autoHideId = 0;
             this._focusOutId = 0;
+            this._cursorLostId = 0;
+            this._focusFallbackId = 0;
             this._candidateIdleId = 0;
             this.style_class = 'candidate-popup-boxpointer';
             this._dummyCursor = new Clutter.Actor({opacity: 0});
@@ -1613,68 +1647,106 @@ const IBusInputSourceIndicator = GObject.registerClass(
 
             this._bindSettings();
 
-            this._ibusReadyID = IBusManager.connect('ready', () => {
-                this._syncPanelService();
-            });
-            this._currentSourceChangedID = InputSourceManager.connect(
-                'current-source-changed',
-                (_manager, oldSource) => {
-                    const prev = this._inputIndicatorLabel.text;
-                    const next = _getCurrentInputLabel();
-                    this._inputIndicatorLabel.text = next;
-                    if (
-                        (oldSource &&
-                            oldSource !== InputSourceManager.currentSource) ||
-                        (prev && next !== prev)
-                    )
-                        this._triggerToggle();
-                    else if (!this._isInputLabelAllowed())
-                        this._updateVisibility();
-                }
-            );
-            this._keymapChangedID = InputSourceManager.connect(
-                'keymap-changed',
-                () => {
-                    const prev = this._inputIndicatorLabel.text;
-                    const next = _getCurrentInputLabel();
-                    this._inputIndicatorLabel.text = next;
-                    if (prev && next !== prev) this._triggerToggle();
-                    else if (!this._isInputLabelAllowed())
-                        this._updateVisibility();
-                }
-            );
-            this._candidateVisibleID = CandidatePopup.connect(
-                'notify::visible',
-                () => this._onCandidatePopupVisibleChanged()
-            );
-            this._overviewHiddenID = Main.overview.connect(
-                'hidden',
-                this._onWindowChanged.bind(this)
-            );
-            this._overviewShowingID = Main.overview.connect(
-                'showing',
-                this._onWindowChanged.bind(this)
-            );
-            this._onWindowChangedID = global.display.connect(
-                'notify::focus-window',
-                this._onWindowChanged.bind(this)
-            );
+            const onWindowChanged = () => this._onWindowChanged();
+            const onSource = k => () => this._onInputSourceChanged(k);
+            for (const [obj, sig, fn] of [
+                [
+                    IBusManager,
+                    'ready',
+                    () => {
+                        if (this._syncPanelService()) this._syncSourceState();
+                    },
+                ],
+                [InputSourceManager, 'current-source-changed', onSource(false)],
+                [InputSourceManager, 'keymap-changed', onSource(true)],
+                [
+                    CandidatePopup,
+                    'notify::visible',
+                    () => this._onCandidatePopupVisibleChanged(),
+                ],
+                [Main.overview, 'hidden', onWindowChanged],
+                [Main.overview, 'showing', onWindowChanged],
+                [global.display, 'notify::focus-window', onWindowChanged],
+            ])
+                this._signals.push([obj, obj.connect(sig, fn)]);
 
             this._syncPanelService();
-            this._inputIndicatorLabel.text = _getCurrentInputLabel();
+            this._syncSourceState();
         }
 
-        _clearSource(prop) {
-            if (this[prop]) {
-                GLib.source_remove(this[prop]);
-                this[prop] = 0;
+        _clearSource(...props) {
+            for (const prop of props) {
+                if (this[prop]) {
+                    GLib.source_remove(this[prop]);
+                    this[prop] = 0;
+                }
             }
         }
 
-        _inToggleWindow() {
+        _cancelContextSync() {
+            this._contextSyncCancellable?.cancel();
+            this._contextSyncCancellable = null;
+        }
+
+        _clearFocusShow() {
+            this._focusShow = FocusShow.NONE;
+            this._recheckDeadlineUs = 0;
+        }
+
+        _expireFocusRecheck() {
+            if (
+                this._focusShow === FocusShow.RECHECK &&
+                GLib.get_monotonic_time() > this._recheckDeadlineUs
+            )
+                this._clearFocusShow();
+        }
+
+        _clearToggleState() {
+            this._toggleState = ToggleState.NONE;
+            this._toggleDeadlineUs = 0;
+        }
+
+        _syncSourceState({key, label} = _getCurrentInputSourceInfo()) {
+            this._lastSourceKey = key;
+            this._inputIndicatorLabel.text = label;
+        }
+
+        _onInputSourceChanged(fromKeymap = false) {
+            const info = _getCurrentInputSourceInfo();
+            const sameSource = info.key === this._lastSourceKey;
+            // A keymap rebuild temporarily replaces the IBus mode with shortName.
+            if (fromKeymap && sameSource && info.key.startsWith('ibus:'))
+                return;
+            const changed =
+                this._lastSourceKey &&
+                (!sameSource || info.label !== this._inputIndicatorLabel.text);
+            this._syncSourceState(info);
+            if (changed) this._triggerToggle();
+            else this._hideIfDisallowed();
+        }
+
+        _hideIfDisallowed() {
+            if (
+                (this._isOpen || this._showDelayId) &&
+                !this._isInputLabelAllowed()
+            )
+                this._updateVisibility();
+        }
+
+        _getActiveSwitcher() {
+            const indicator = _getInputSourceIndicator();
             return (
-                this._toggleDeadlineUs > 0 &&
-                GLib.get_monotonic_time() <= this._toggleDeadlineUs
+                InputSourceManager?._switcherPopup ??
+                (indicator?.menu?.isOpen ? indicator.menu : null)
+            );
+        }
+
+        _isTogglePending() {
+            return (
+                this._toggleState === ToggleState.DEFERRED ||
+                (this._toggleState === ToggleState.PENDING &&
+                    this._toggleDeadlineUs > 0 &&
+                    GLib.get_monotonic_time() <= this._toggleDeadlineUs)
             );
         }
 
@@ -1701,18 +1773,144 @@ const IBusInputSourceIndicator = GObject.registerClass(
             );
         }
 
+        _resetFocusState(
+            animation = BoxPointer.PopupAnimation.NONE,
+            keepToggle = false
+        ) {
+            this._clearSource(
+                '_focusOutId',
+                '_cursorLostId',
+                '_focusFallbackId',
+                '_candidateIdleId'
+            );
+            this._hasFocus = false;
+            this._hasCursorPos = false;
+            this._clearFocusShow();
+            this._pendingCursorRect = null;
+            if (!keepToggle) {
+                this._clearToggleState();
+                this._lastFocusPath = null;
+                this._lastWindowCursorRect = null;
+            }
+            this._closeIndicator(animation);
+        }
+
         _scheduleFocusOut() {
+            this._cancelContextSync();
+            this._clearSource('_cursorLostId', '_focusFallbackId');
+            this._pendingCursorRect = null;
             if (this._focusOutId) return;
+            if (this._hasCursorPos && this._lastWindowCursorRect)
+                this._lastWindowCursorRect.timeUs = GLib.get_monotonic_time();
+            const switcher = this._getActiveSwitcher();
+            let pausedForSwitcher = false;
             this._focusOutId = GLib.timeout_add(
                 GLib.PRIORITY_DEFAULT,
                 FOCUS_OUT_GRACE_MS,
                 () => {
+                    if (switcher && this._getActiveSwitcher() === switcher) {
+                        if (this._lastWindowCursorRect)
+                            this._lastWindowCursorRect.timeUs =
+                                GLib.get_monotonic_time();
+                        if (pausedForSwitcher) return GLib.SOURCE_CONTINUE;
+                        pausedForSwitcher = true;
+                        this._hasFocus = false;
+                        this._hasCursorPos = false;
+                        this._clearFocusShow();
+                        this._closeIndicator();
+                        return GLib.SOURCE_CONTINUE;
+                    }
                     this._focusOutId = 0;
-                    this._hasFocus = false;
+                    this._resetFocusState(
+                        BoxPointer.PopupAnimation[this.animation],
+                        this._isTogglePending()
+                    );
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+        }
+
+        _scheduleCursorLost() {
+            this._clearSource('_focusFallbackId');
+            this._pendingCursorRect = null;
+            if (
+                this._focusOutId ||
+                this._cursorLostId ||
+                (!this._hasCursorPos && !this._isOpen)
+            )
+                return;
+            this._cursorLostId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                FOCUS_OUT_GRACE_MS,
+                () => {
+                    this._cursorLostId = 0;
                     this._hasCursorPos = false;
-                    this._toggleDeadlineUs = 0;
-                    this._deferredByCandidate = false;
+                    this._lastWindowCursorRect = null;
+                    this._recheckDeadlineUs = 0;
+                    if (this._hasFocus) this._focusShow = FocusShow.NEW;
                     this._closeIndicator();
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+        }
+
+        _isRectInWindow(rect, win) {
+            if (global.stage.key_focus || !win?.get_frame_rect) return true;
+            const frame = win.get_frame_rect();
+            return (
+                rect.x >= frame.x &&
+                rect.x <= frame.x + frame.width &&
+                rect.y >= frame.y &&
+                rect.y <= frame.y + frame.height
+            );
+        }
+
+        _isUsablePendingRect(rect, win) {
+            return Boolean(
+                rect &&
+                rect.window === win &&
+                GLib.get_monotonic_time() - rect.timeUs <=
+                    FOCUS_CURSOR_STALE_US &&
+                this._isRectInWindow(rect, win)
+            );
+        }
+
+        _scheduleFocusFallback() {
+            this._clearSource('_focusFallbackId');
+            const initialWin = InputSourceManager._getCurrentWindow();
+            if (
+                this._needsFreshCursorForWindow ||
+                !this._isUsablePendingRect(this._pendingCursorRect, initialWin)
+            ) {
+                this._pendingCursorRect = null;
+                return;
+            }
+            this._focusFallbackId = GLib.timeout_add(
+                GLib.PRIORITY_DEFAULT,
+                FOCUS_CURSOR_FALLBACK_MS,
+                () => {
+                    this._focusFallbackId = 0;
+                    const rect = this._pendingCursorRect;
+                    this._pendingCursorRect = null;
+                    if (
+                        !rect ||
+                        !this._hasFocus ||
+                        this._focusOutId ||
+                        this._needsFreshCursorForWindow
+                    ) {
+                        this._showDelayElapsed = false;
+                        return GLib.SOURCE_REMOVE;
+                    }
+                    const win = InputSourceManager._getCurrentWindow();
+                    if (rect.window === win && this._isRectInWindow(rect, win))
+                        this._applyCursorGeometry(
+                            rect.x,
+                            rect.y,
+                            rect.w,
+                            rect.h
+                        );
+                    else if (this._showDelayElapsed || this._isTogglePending())
+                        this._updateVisibility();
                     return GLib.SOURCE_REMOVE;
                 }
             );
@@ -1735,119 +1933,219 @@ const IBusInputSourceIndicator = GObject.registerClass(
         }
 
         _disconnectPanelService(disconnectSignals = true) {
+            this._cancelContextSync();
             const panelService = this._panelService;
             this._panelService = null;
-            for (const prop of [
-                '_panelServiceDestroyID',
-                '_setCursorLocationID',
-                '_setCursorLocationRelativeID',
-                '_focusInID',
-                '_focusOutID',
-            ]) {
-                if (disconnectSignals && this[prop] && panelService)
-                    panelService.disconnect(this[prop]);
-                this[prop] = 0;
+            if (disconnectSignals && panelService) {
+                for (const id of this._panelServiceSignals)
+                    panelService.disconnect(id);
             }
+            this._panelServiceSignals = [];
         }
 
         _syncPanelService() {
-            if (IBusManager._panelService === this._panelService) return;
+            if (IBusManager._panelService === this._panelService) return false;
             this._connectPanelService(IBusManager._panelService);
             if (this._panelService)
                 console.log(_('IBus panel service connected!'));
-            this._inputIndicatorLabel.text = _getCurrentInputLabel();
+            return true;
+        }
+
+        _syncCurrentInputContext() {
+            const ibus = IBusManager?._ibus;
+            if (
+                !ibus?.is_connected?.() ||
+                typeof ibus.current_input_context_async !== 'function'
+            )
+                return;
+            const startWindow = InputSourceManager._getCurrentWindow();
+            const cancellable = new Gio.Cancellable();
+            this._contextSyncCancellable = cancellable;
+            ibus.current_input_context_async(-1, cancellable, (bus, res) => {
+                const isCurrent = this._contextSyncCancellable === cancellable;
+                if (isCurrent) this._contextSyncCancellable = null;
+                let path;
+                try {
+                    path = bus.current_input_context_async_finish(res);
+                } catch {
+                    return;
+                }
+                if (
+                    !isCurrent ||
+                    cancellable.is_cancelled() ||
+                    InputSourceManager._getCurrentWindow() !== startWindow ||
+                    typeof path !== 'string' ||
+                    !path ||
+                    path.endsWith('/InputContext_1')
+                )
+                    return;
+                this._hasFocus = true;
+                this._lastFocusPath = path;
+                const rect = this._pendingCursorRect;
+                if (this._isUsablePendingRect(rect, startWindow))
+                    this._applyCursorGeometry(rect.x, rect.y, rect.w, rect.h);
+            });
         }
 
         _connectPanelService(panelService) {
             this._disconnectPanelService(true);
             this._panelService = panelService;
             if (!panelService) {
-                this._hasFocus = false;
-                this._hasCursorPos = false;
-                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+                this._resetFocusState(BoxPointer.PopupAnimation.NONE);
                 return;
             }
 
-            this._panelServiceDestroyID = panelService.connect(
-                'destroy',
-                () => {
-                    if (this._panelService !== panelService) return;
-                    this._disconnectPanelService(false);
-                    this._hasFocus = false;
-                    this._hasCursorPos = false;
-                    this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+            const on = (sig, cb) =>
+                this._panelServiceSignals.push(panelService.connect(sig, cb));
+            on('destroy', () => {
+                if (this._panelService !== panelService) return;
+                this._disconnectPanelService(false);
+                this._resetFocusState(BoxPointer.PopupAnimation.NONE);
+            });
+            on('set-cursor-location', (_ps, x, y, w, h) => {
+                if (this._isInvalidCursorRect(x, y, w, h)) {
+                    this._scheduleCursorLost();
+                    return;
                 }
-            );
-            this._setCursorLocationID = panelService.connect(
-                'set-cursor-location',
-                (_ps, x, y, w, h) => {
+                const focusWindow = global.display.focus_window;
+                let rect = new Mtk.Rectangle({x, y, width: w, height: h});
+                if (!global.stage.key_focus && focusWindow)
+                    rect = focusWindow.protocol_to_stage_rect(rect);
+                this._setDummyCursorGeometry(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height
+                );
+            });
+            try {
+                on('set-cursor-location-relative', (_ps, x, y, w, h) => {
                     if (this._isInvalidCursorRect(x, y, w, h)) {
-                        this._scheduleFocusOut();
+                        this._scheduleCursorLost();
                         return;
                     }
                     const focusWindow = global.display.focus_window;
-                    let rect = new Mtk.Rectangle({x, y, width: w, height: h});
-                    if (!global.stage.key_focus && focusWindow)
-                        rect = focusWindow.protocol_to_stage_rect(rect);
-                    this._setDummyCursorGeometry(
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height
+                    const windowActor = focusWindow?.get_compositor_private();
+                    if (!windowActor) return;
+                    const rect = focusWindow.protocol_to_stage_rect(
+                        new Mtk.Rectangle({x, y, width: w, height: h})
                     );
-                }
-            );
-            try {
-                this._setCursorLocationRelativeID = panelService.connect(
-                    'set-cursor-location-relative',
-                    (_ps, x, y, w, h) => {
-                        if (this._isInvalidCursorRect(x, y, w, h)) {
-                            this._scheduleFocusOut();
-                            return;
-                        }
-                        const focusWindow = global.display.focus_window;
-                        if (!focusWindow) return;
-                        const windowActor =
-                            focusWindow.get_compositor_private();
-                        if (!windowActor) return;
-                        let rect = new Mtk.Rectangle({
-                            x,
-                            y,
-                            width: w,
-                            height: h,
-                        });
-                        rect = focusWindow.protocol_to_stage_rect(rect);
-                        const scale = windowActor.get_resource_scale();
-                        this._setDummyCursorGeometry(
-                            windowActor.x + rect.x / scale,
-                            windowActor.y + rect.y / scale,
-                            rect.width / scale,
-                            rect.height / scale
-                        );
-                    }
-                );
+                    const scale = windowActor.get_resource_scale();
+                    this._setDummyCursorGeometry(
+                        windowActor.x + rect.x / scale,
+                        windowActor.y + rect.y / scale,
+                        rect.width / scale,
+                        rect.height / scale
+                    );
+                });
             } catch (e) {
-                // Only recent IBus versions have support for this signal
-                // which is used for wayland clients. In order to work
-                // with older IBus versions we can silently ignore the
-                // signal's absence.
+                // Only recent IBus versions support this signal for Wayland clients.
                 console.log(e);
             }
-            this._focusInID = panelService.connect('focus-in', (_ps, path) => {
-                if (path?.endsWith?.('/InputContext_1')) return;
-                this._clearSource('_focusOutId');
-                this._hasFocus = true;
-                if (!CandidatePopup.visible) this._updateVisibility();
-            });
-            this._focusOutID = panelService.connect('focus-out', () => {
+            on('focus-in', (_ps, path) => this._onFocusIn(path));
+            on('focus-out', () => {
                 this._clearSource('_candidateIdleId');
                 this._scheduleFocusOut();
             });
+            this._syncCurrentInputContext();
+        }
+
+        _samePath(a, b) {
+            return !a || !b || a === b;
+        }
+
+        _seedToggleCursorFallback(path) {
+            const saved = this._lastWindowCursorRect;
+            if (
+                !saved ||
+                this._needsFreshCursorForWindow ||
+                saved.window !== InputSourceManager._getCurrentWindow() ||
+                this._isUsablePendingRect(
+                    this._pendingCursorRect,
+                    saved.window
+                ) ||
+                !this._samePath(path, saved.path)
+            )
+                return;
+            if (
+                GLib.get_monotonic_time() - saved.timeUs >
+                FOCUS_CURSOR_STALE_US
+            ) {
+                this._lastWindowCursorRect = null;
+                return;
+            }
+            this._pendingCursorRect = {...saved};
+        }
+
+        _matchesLastCursorRect(x, y, w, h, win) {
+            const rect = this._lastWindowCursorRect;
+            return Boolean(
+                rect &&
+                rect.window === win &&
+                this._samePath(this._lastFocusPath, rect.path) &&
+                rect.x === x &&
+                rect.y === y &&
+                rect.w === w &&
+                rect.h === h
+            );
+        }
+
+        _enterFocusFallback(path, recheck, isTogglePending) {
+            if (recheck) {
+                this._focusShow = FocusShow.RECHECK;
+                this._recheckDeadlineUs =
+                    GLib.get_monotonic_time() + FOCUS_RECHECK_US;
+            } else {
+                this._focusShow = FocusShow.NEW;
+                this._recheckDeadlineUs = 0;
+                this._hasCursorPos = false;
+                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+            }
+            if (isTogglePending) this._seedToggleCursorFallback(path);
+            this._scheduleFocusFallback();
+            if (
+                recheck &&
+                this._showDelayElapsed &&
+                !this._pendingCursorRect &&
+                !CandidatePopup.visible
+            )
+                this._updateVisibility();
+        }
+
+        _onFocusIn(path) {
+            if (path?.endsWith('/InputContext_1')) return;
+            this._cancelContextSync();
+            const hadFocus = this._hasFocus;
+            const hadPendingFocusOut = this._focusOutId !== 0;
+            const isTogglePending = this._isTogglePending();
+            const isSameContext = this._samePath(path, this._lastFocusPath);
+            const canReuseCursor =
+                isSameContext &&
+                this._hasCursorPos &&
+                !this._needsFreshCursorForWindow;
+            this._clearSource(
+                '_focusOutId',
+                '_cursorLostId',
+                '_focusFallbackId'
+            );
+            this._hasFocus = true;
+            if (path) this._lastFocusPath = path;
+
+            if (isTogglePending && canReuseCursor) {
+                this._clearFocusShow();
+                this._scheduleFocusFallback();
+                if (!CandidatePopup.visible) this._updateVisibility();
+                return;
+            }
+            const recheck = hadFocus && hadPendingFocusOut && canReuseCursor;
+            if (recheck || !hadFocus || hadPendingFocusOut || !isSameContext)
+                this._enterFocusFallback(path, recheck, isTogglePending);
+            else if (!CandidatePopup.visible) this._updateVisibility();
         }
 
         _setDummyCursorGeometry(x, y, w, h) {
             if (this._isInvalidCursorRect(x, y, w, h)) {
-                this._scheduleFocusOut();
+                this._scheduleCursorLost();
                 return;
             }
             const posX = Math.round(x);
@@ -1855,39 +2153,73 @@ const IBusInputSourceIndicator = GObject.registerClass(
             const width = Math.max(0, Math.round(w));
             const height = Math.max(0, Math.round(h));
 
-            this._clearSource('_focusOutId');
-            const [prevX, prevY] = this._dummyCursor.get_position();
-            const [prevW, prevH] = this._dummyCursor.get_size();
-            const sameGeometry =
-                this._hasCursorPos &&
-                prevX === posX &&
-                prevY === posY &&
-                prevW === width &&
-                prevH === height;
-
-            this._hasFocus = true;
-            this._hasCursorPos = true;
-            this._dummyCursor.set_position(posX, posY);
-            this._dummyCursor.set_size(width, height);
-
-            const isToggle =
-                this._inToggleWindow() || this._deferredByCandidate;
-            if (this.onlyOnToggle && !isToggle) {
-                if (this._isOpen) this.setPosition(this._dummyCursor, 0);
+            // Stash pre-focus-in cursor updates without marking focus active
+            // or clearing a pending focus-out.
+            if (!this._hasFocus || this._focusOutId) {
+                this._pendingCursorRect = {
+                    x: posX,
+                    y: posY,
+                    w: width,
+                    h: height,
+                    window: InputSourceManager._getCurrentWindow(),
+                    timeUs: GLib.get_monotonic_time(),
+                };
                 return;
             }
+
+            this._applyCursorGeometry(posX, posY, width, height);
+        }
+
+        _applyCursorGeometry(posX, posY, width, height) {
+            this._clearSource('_cursorLostId', '_focusFallbackId');
+            this._pendingCursorRect = null;
+            const currentWindow = InputSourceManager._getCurrentWindow();
+            this._expireFocusRecheck();
+            const sameCaret = this._matchesLastCursorRect(
+                posX,
+                posY,
+                width,
+                height,
+                currentWindow
+            );
+            if (this._focusShow === FocusShow.RECHECK && !sameCaret) {
+                this._focusShow = FocusShow.NEW;
+                this._recheckDeadlineUs = 0;
+            }
+            const sameGeometry = this._hasCursorPos && sameCaret;
+
+            this._hasCursorPos = true;
+            this._needsFreshCursorForWindow = false;
+            this._lastWindowCursorRect = {
+                x: posX,
+                y: posY,
+                w: width,
+                h: height,
+                path: this._lastFocusPath,
+                window: currentWindow,
+                timeUs: GLib.get_monotonic_time(),
+            };
+            if (!sameGeometry || !this._isOpen) {
+                this._dummyCursor.set_position(posX, posY);
+                this._dummyCursor.set_size(width, height);
+                if (this._isOpen) this.setPosition(this._dummyCursor, 0);
+            }
+
             if (
                 sameGeometry &&
-                (this._isOpen || (!isToggle && this._showDelayId))
+                !this._isTogglePending() &&
+                this._focusShow !== FocusShow.NEW &&
+                (this._isOpen || this._showDelayId)
             )
                 return;
+
             this._updateVisibility();
         }
 
         _closeIndicator(animation = BoxPointer.PopupAnimation[this.animation]) {
             this._stopDrag();
-            this._clearSource('_autoHideId');
-            this._clearSource('_showDelayId');
+            this._clearSource('_autoHideId', '_showDelayId');
+            this._showDelayElapsed = false;
             const wasOpen = this._isOpen;
             this._isOpen = false;
             if (
@@ -1938,116 +2270,138 @@ const IBusInputSourceIndicator = GObject.registerClass(
             const currentWindow = InputSourceManager._getCurrentWindow();
             if (currentWindow !== this._lastWindow) {
                 this._lastWindow = currentWindow;
-                this._clearSource('_focusOutId');
-                this._clearSource('_candidateIdleId');
-                this._hasFocus = false;
-                this._hasCursorPos = false;
-                this._deferredByCandidate = false;
-                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+                this._cancelContextSync();
+                this._needsFreshCursorForWindow = true;
+                this._resetFocusState(BoxPointer.PopupAnimation.NONE);
             }
             return currentWindow;
         }
 
         _triggerToggle() {
             const currentWindow = this._syncWindow();
-            this._inputIndicatorLabel.text = _getCurrentInputLabel();
-            if (!currentWindow) {
-                this._toggleDeadlineUs = 0;
+            if (!currentWindow && !global.stage.key_focus) {
+                this._clearToggleState();
                 this._closeIndicator();
                 return;
             }
+            this._toggleState = ToggleState.PENDING;
             this._toggleDeadlineUs =
                 GLib.get_monotonic_time() + TOGGLE_WINDOW_US;
             this._updateVisibility();
         }
 
+        _scheduleShowDelay() {
+            this._closeIndicator(BoxPointer.PopupAnimation.NONE);
+            this._showDelayId = GLib.timeout_add_seconds(
+                GLib.PRIORITY_DEFAULT,
+                this.showTime,
+                () => {
+                    this._showDelayId = 0;
+                    if (
+                        this._focusOutId ||
+                        this._cursorLostId ||
+                        this._focusFallbackId
+                    ) {
+                        this._showDelayElapsed = true;
+                        return GLib.SOURCE_REMOVE;
+                    }
+                    if (
+                        !this.onlyOnToggle &&
+                        this._hasFocus &&
+                        this._hasCursorPos &&
+                        !CandidatePopup.visible &&
+                        this._isInputLabelAllowed()
+                    )
+                        this._showIndicator();
+                    return GLib.SOURCE_REMOVE;
+                }
+            );
+        }
+
+        _canShowNow(isToggle, allowShow) {
+            if (this._focusFallbackId || this._focusOutId || this._cursorLostId)
+                return false;
+            if (
+                !isToggle &&
+                !this._showDelayElapsed &&
+                this._focusShow === FocusShow.RECHECK
+            )
+                return false;
+            return !this.onlyOnToggle || allowShow;
+        }
+
         _updateVisibility() {
+            this._expireFocusRecheck();
             if (
                 !Main.layoutManager.monitors?.length ||
                 !this._isInputLabelAllowed()
             ) {
-                this._toggleDeadlineUs = 0;
-                this._deferredByCandidate = false;
+                this._clearToggleState();
+                this._clearFocusShow();
                 this._closeIndicator();
                 return;
             }
             if (CandidatePopup.visible) {
-                if (this._inToggleWindow()) this._deferredByCandidate = true;
+                if (this._isTogglePending())
+                    this._toggleState = ToggleState.DEFERRED;
+                else this._clearToggleState();
+                this._clearFocusShow();
                 this._closeIndicator(BoxPointer.PopupAnimation.NONE);
                 return;
             }
-            const isToggle =
-                this._inToggleWindow() || this._deferredByCandidate;
+            const isToggle = this._isTogglePending();
+            const allowShow = isToggle || this._focusShow === FocusShow.NEW;
             if (!this._hasFocus || !this._hasCursorPos) {
-                if (!isToggle) this._closeIndicator();
+                if (!allowShow) this._closeIndicator();
                 return;
             }
-            if (this.onlyOnToggle && !isToggle) return;
+            if (!this._canShowNow(isToggle, allowShow)) return;
 
-            this._deferredByCandidate = false;
-            if (this.onlyOnToggle) this._toggleDeadlineUs = 0;
-            this._clearSource('_autoHideId');
-            this._clearSource('_showDelayId');
+            const showDelayElapsed = this._showDelayElapsed;
+            this._clearToggleState();
+            this._clearFocusShow();
+            this._clearSource('_autoHideId', '_showDelayId');
+            this._showDelayElapsed = false;
 
-            if (this.enableShowDelay && !isToggle) {
-                this._closeIndicator(BoxPointer.PopupAnimation.NONE);
-                this._showDelayId = GLib.timeout_add_seconds(
-                    GLib.PRIORITY_DEFAULT,
-                    this.showTime,
-                    () => {
-                        this._showDelayId = 0;
-                        if (
-                            !this.onlyOnToggle &&
-                            this._hasFocus &&
-                            this._hasCursorPos &&
-                            !CandidatePopup.visible &&
-                            this._isInputLabelAllowed()
-                        )
-                            this._showIndicator();
-                        return GLib.SOURCE_REMOVE;
-                    }
-                );
-            } else {
-                this._showIndicator();
-            }
+            if (
+                this.enableShowDelay &&
+                !showDelayElapsed &&
+                !isToggle &&
+                !this.onlyOnToggle
+            )
+                this._scheduleShowDelay();
+            else this._showIndicator();
         }
 
         _onWindowChanged() {
-            this._syncPanelService();
+            if (this._syncPanelService()) this._syncSourceState();
             const currentWindow = this._syncWindow();
-            if (!currentWindow) {
-                this._toggleDeadlineUs = 0;
+            if (!currentWindow && !global.stage.key_focus) {
+                this._clearToggleState();
                 this._closeIndicator();
-                return;
             }
-            if (this._panelService) this._triggerToggle();
         }
 
         /* Settings */
         // Indicate only when switching input source
         set inputindtog(inputindtog) {
             this.onlyOnToggle = inputindtog;
-            if (inputindtog) this._clearSource('_showDelayId');
+            if (inputindtog) {
+                this._clearSource('_showDelayId');
+                this._showDelayElapsed = false;
+            }
         }
 
         // Indicate only when using ASCII mode
         set inputindASCII(inputindASCII) {
             this.onlyASCII = inputindASCII;
-            if (
-                (this._isOpen || this._showDelayId) &&
-                !this._isInputLabelAllowed()
-            )
-                this._updateVisibility();
+            this._hideIfDisallowed();
         }
 
         // Don't indicate when using single mode IME
         set inputindsingle(inputindsingle) {
             this.ignoreSingleModeIME = inputindsingle;
-            if (
-                (this._isOpen || this._showDelayId) &&
-                !this._isInputLabelAllowed()
-            )
-                this._updateVisibility();
+            this._hideIfDisallowed();
         }
 
         _updateReactive() {
@@ -2068,8 +2422,8 @@ const IBusInputSourceIndicator = GObject.registerClass(
                     'button-press-event',
                     (_actor, event) => {
                         if (_eventHasButton(event, SECONDARY_BUTTON)) {
-                            this._toggleDeadlineUs = 0;
-                            this._deferredByCandidate = false;
+                            this._clearToggleState();
+                            this._clearFocusShow();
                             this._closeIndicator();
                         }
                     }
@@ -2315,102 +2669,25 @@ const IBusInputSourceIndicator = GObject.registerClass(
         }
 
         _bindSettings() {
-            gsettings.bind(
-                Fields.INPUTINDTOG,
-                this,
-                'inputindtog',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDASCII,
-                this,
-                'inputindASCII',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDSINGLE,
-                this,
-                'inputindsingle',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDRIGC,
-                this,
-                'inputindrigc',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDSCROLL,
-                this,
-                'inputindscroll',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDANIM,
-                this,
-                'inputindanim',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDUSEF,
-                this,
-                'inputindusef',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDCUSTOMFONT,
-                this,
-                'fontname',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.USEINPUTINDLCLK,
-                this,
-                'useinputindlclk',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDLCLICK,
-                this,
-                'inputindlclick',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.USEINDOPACITY,
-                this,
-                'useindopacity',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INDOPACITY,
-                this,
-                'indopacity',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.USEINDSHOWD,
-                this,
-                'useindshowd',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDSHOW,
-                this,
-                'inputindshow',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.USEINDAUTOHID,
-                this,
-                'useindautohid',
-                Gio.SettingsBindFlags.GET
-            );
-            gsettings.bind(
-                Fields.INPUTINDHID,
-                this,
-                'inputindhid',
-                Gio.SettingsBindFlags.GET
-            );
+            for (const [key, prop] of [
+                [Fields.INPUTINDTOG, 'inputindtog'],
+                [Fields.INPUTINDASCII, 'inputindASCII'],
+                [Fields.INPUTINDSINGLE, 'inputindsingle'],
+                [Fields.INPUTINDRIGC, 'inputindrigc'],
+                [Fields.INPUTINDSCROLL, 'inputindscroll'],
+                [Fields.INPUTINDANIM, 'inputindanim'],
+                [Fields.INPUTINDUSEF, 'inputindusef'],
+                [Fields.INPUTINDCUSTOMFONT, 'fontname'],
+                [Fields.USEINPUTINDLCLK, 'useinputindlclk'],
+                [Fields.INPUTINDLCLICK, 'inputindlclick'],
+                [Fields.USEINDOPACITY, 'useindopacity'],
+                [Fields.INDOPACITY, 'indopacity'],
+                [Fields.USEINDSHOWD, 'useindshowd'],
+                [Fields.INPUTINDSHOW, 'inputindshow'],
+                [Fields.USEINDAUTOHID, 'useindautohid'],
+                [Fields.INPUTINDHID, 'inputindhid'],
+            ])
+                gsettings.bind(key, this, prop, Gio.SettingsBindFlags.GET);
         }
 
         _destroy_indicator() {
@@ -2433,32 +2710,17 @@ const IBusInputSourceIndicator = GObject.registerClass(
                 this._themeContext = null;
             }
             this._disconnectPanelService(true);
-            if (this._ibusReadyID)
-                (IBusManager.disconnect(this._ibusReadyID),
-                    (this._ibusReadyID = 0));
-            if (this._currentSourceChangedID)
-                (InputSourceManager.disconnect(this._currentSourceChangedID),
-                    (this._currentSourceChangedID = 0));
-            if (this._keymapChangedID)
-                (InputSourceManager.disconnect(this._keymapChangedID),
-                    (this._keymapChangedID = 0));
-            if (this._candidateVisibleID)
-                (CandidatePopup.disconnect(this._candidateVisibleID),
-                    (this._candidateVisibleID = 0));
-            this._clearSource('_focusOutId');
-            this._clearSource('_candidateIdleId');
+            for (const [obj, id] of this._signals) obj.disconnect(id);
+            this._signals = [];
+            this._clearSource(
+                '_focusOutId',
+                '_cursorLostId',
+                '_focusFallbackId',
+                '_candidateIdleId'
+            );
         }
 
         destroy() {
-            if (this._onWindowChangedID)
-                (global.display.disconnect(this._onWindowChangedID),
-                    (this._onWindowChangedID = 0));
-            if (this._overviewShowingID)
-                (Main.overview.disconnect(this._overviewShowingID),
-                    (this._overviewShowingID = 0));
-            if (this._overviewHiddenID)
-                (Main.overview.disconnect(this._overviewHiddenID),
-                    (this._overviewHiddenID = 0));
             this._destroy_indicator();
             // Hide synchronously before actor disposal so BoxPointer restores
             // compositor unredirection across both GS <= 50 and GS 51+.

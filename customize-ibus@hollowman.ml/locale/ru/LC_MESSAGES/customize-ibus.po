@@ -377,8 +377,8 @@ msgid "Use input source indicator"
 msgstr "Использовать индикатор источника ввода"
 
 #: prefs.js:579
-msgid "Indicate only when switching input source"
-msgstr "Показывать индикатор только при переключении источника"
+msgid "Indicate only when switching input source or focusing input"
+msgstr ""
 
 #: prefs.js:585
 msgid "Indicate only when using ASCII mode"
@@ -577,15 +577,17 @@ msgstr ""
 "span>"
 
 #: prefs.js:1890
+#, fuzzy
 msgid ""
 "Here you can set to show input source indicator, default is to show "
 "indicator every time you type, move caret or switch input source. You can "
-"set to show indicator only when switching input source. You can also set to "
-"only notify in ASCII mode (for multi-mode IME), not notify when using single "
-"mode IME, mouse right click to close indicator, scroll to switch input "
-"source, popup animation, font, mouse left click to switch input source or "
-"drag to move indicator, indicator opacity, enable show delay and show "
-"timeout (in seconds), enable auto-hide and auto-hide timeout (in seconds)."
+"set to show indicator only when switching input source or focusing input. "
+"You can also set to only notify in ASCII mode (for multi-mode IME), not "
+"notify when using single mode IME, mouse right click to close indicator, "
+"scroll to switch input source, popup animation, font, mouse left click to "
+"switch input source or drag to move indicator, indicator opacity, enable "
+"show delay and show timeout (in seconds), enable auto-hide and auto-hide "
+"timeout (in seconds)."
 msgstr ""
 "Здесь можно включить индикатор источника ввода (по умолчанию показывается "
 "при наборе, перемещении курсора или переключении источника). Можно настроить "
@@ -596,9 +598,10 @@ msgstr ""
 "таймаут скрытия (в секундах), автоскрытие и таймаут автоскрытия."
 
 #: prefs.js:1899
+#, fuzzy
 msgid ""
 "<span size=\"small\"><b>Note:</b> If you choose to enable the show delay, "
-"there won't be a show delay when you switch input source or window.</span>"
+"there won't be a show delay when you switch input source.</span>"
 msgstr ""
 "<span size=\"small\"><b>Примечание:</b> При включенной задержке показа она "
 "не применяется при переключении источника или окна.</span>"

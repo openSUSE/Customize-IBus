@@ -376,8 +376,8 @@ msgid "Use input source indicator"
 msgstr "உள்ளீட்டு மூல காட்டி பயன்படுத்தவும்"
 
 #: prefs.js:579
-msgid "Indicate only when switching input source"
-msgstr "உள்ளீட்டு மூலத்தை மாற்றும்போது மட்டுமே குறிக்கவும்"
+msgid "Indicate only when switching input source or focusing input"
+msgstr ""
 
 #: prefs.js:585
 msgid "Indicate only when using ASCII mode"
@@ -579,15 +579,17 @@ msgstr ""
 "மெனுவைத் இயல்பாகத் திறக்கும், நேர்மாறாக. </span>"
 
 #: prefs.js:1890
+#, fuzzy
 msgid ""
 "Here you can set to show input source indicator, default is to show "
 "indicator every time you type, move caret or switch input source. You can "
-"set to show indicator only when switching input source. You can also set to "
-"only notify in ASCII mode (for multi-mode IME), not notify when using single "
-"mode IME, mouse right click to close indicator, scroll to switch input "
-"source, popup animation, font, mouse left click to switch input source or "
-"drag to move indicator, indicator opacity, enable show delay and show "
-"timeout (in seconds), enable auto-hide and auto-hide timeout (in seconds)."
+"set to show indicator only when switching input source or focusing input. "
+"You can also set to only notify in ASCII mode (for multi-mode IME), not "
+"notify when using single mode IME, mouse right click to close indicator, "
+"scroll to switch input source, popup animation, font, mouse left click to "
+"switch input source or drag to move indicator, indicator opacity, enable "
+"show delay and show timeout (in seconds), enable auto-hide and auto-hide "
+"timeout (in seconds)."
 msgstr ""
 "உள்ளீட்டு மூல காட்டி காட்ட இங்கே நீங்கள் அமைக்கலாம், ஒவ்வொரு முறையும் நீங்கள் தட்டச்சு "
 "செய்யும்போது, கேரட்டை நகர்த்த அல்லது உள்ளீட்டு மூலத்தை மாற்றும் ஒவ்வொரு முறையும் "
@@ -600,9 +602,10 @@ msgstr ""
 "மறைவை இயக்கவும் மற்றும் தானாக மறைத்தல் காலக்கெடு (விநாடிகளில்)."
 
 #: prefs.js:1899
+#, fuzzy
 msgid ""
 "<span size=\"small\"><b>Note:</b> If you choose to enable the show delay, "
-"there won't be a show delay when you switch input source or window.</span>"
+"there won't be a show delay when you switch input source.</span>"
 msgstr ""
 "<span size=\"small\"> <b> குறிப்பு: </b> காட்சி தாமதத்தை இயக்க நீங்கள் தேர்வுசெய்தால், "
 "உள்ளீட்டு மூல அல்லது சாளரத்தை மாற்றும்போது காட்சி நேரந்தவறுகை இருக்காது. </span>"
